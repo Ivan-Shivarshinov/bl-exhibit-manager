@@ -30,7 +30,7 @@ def ocr_pages(store, pid, did, part, source, pages, language, cancel, progress):
         progress(i, len(pages), f'Проверяем страницу {page}')
         try:
             current = material_text.page_status(store, pid, did, part, page, source)
-            if current['record']:
+            if material_text.reusable(current['record'], language):
                 reused += 1
             elif current['embedded']:
                 embedded += 1
@@ -78,7 +78,7 @@ def index_pages(store, pid, cancel, progress):
                     else:
                         try:
                             with pdf.PDF_LOCK, closing(document[page_number - 1]) as page, closing(page.get_textpage()) as text:
-                                value = material_text.embedded_value(text)
+                                value = material_text.embedded_page(page, text)
                         except (ValueError, pdf.pdfium.PdfiumError):
                             unavailable += 1
                         else:

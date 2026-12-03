@@ -24,12 +24,14 @@ from exhibit.translation import Translations
 from tests.pdf_forms import form_pdf
 
 
-def mixed_pdf(scan_text='Shipment adjustment received and confirmed'):
+def mixed_pdf(scan_text='Shipment adjustment received and confirmed', *, footer=None):
     native = make_pdf('Synthetic evidence', [['Срок поставки продлён по письму.']])
     image = pdf.render_png(make_pdf('Synthetic evidence', [[scan_text]]), 1, 2)
     raster = BytesIO()
     document = canvas.Canvas(raster, pagesize=A4, invariant=1)
     document.drawImage(ImageReader(BytesIO(image)), 0, 0, *A4)
+    if footer:
+        document.drawString(290, 12, footer)
     document.save()
     writer = PdfWriter()
     writer.append(BytesIO(native))
@@ -90,6 +92,58 @@ class MaterialTextTests(TestCase):
         hit, = material_text.search_project(self.store, self.pid, '"contract deadline"', part='translation')['hits']
         self.assertEqual((hit['part'], hit['document'], hit['page']), ('translation', second['id'], 1))
         self.assertEqual(material_text.search_project(self.store, self.pid, 'contract', part='original')['hits'], [])
+
+    def test_numbered_scan_preserves_footer_and_reports_incomplete_coverage(self):
+        numbered = mixed_pdf(footer='Bates 000137')
+        self.store.upload(self.store.load(self.pid), 'Numbered.pdf', numbered, did=self.did)
+        digest = self.store.load(self.pid)['documents'][0]['original']['sha256']
+        args = (self.store, self.pid, self.did, 'original', 2, digest)
+        self.assertTrue(material_text.page_status(*args)['partial_text'])
+        for query, count in [('shipment', 0), ('000137', 1), ('shipment', 0)]:
+            result = material_text.search_project(self.store, self.pid, query)
+            self.assertEqual((result['partial_text'], len(result['hits'])), (1, count))
+        with (patch.object(material_text, 'executable', return_value='test-engine'),
+              patch.object(material_text, 'engine_languages', return_value=['eng']),
+              patch.object(material_text, 'run_engine', return_value=fake_tsv())):
+            draft = material_text.recognize(*args, 'eng')
+        material_text.confirm(*args, draft['revision'], ['Delivery confirmed'])
+        for query, method in [('000137', 'embedded'), ('delivery', 'confirmed-ocr')]:
+            result = material_text.search_project(self.store, self.pid, query)
+            self.assertEqual(result['hits'][0]['method'], method)
+            self.assertEqual(result['partial_text'], 0)
+        copy = searchable_pdf.make_copy(self.store, self.pid, self.did, 'original', digest)
+        self.assertEqual(pdf.render_png(copy, 2), pdf.render_png(numbered, 2))
+        self.assertIn('Delivery confirmed', PdfReader(BytesIO(copy)).pages[1].extract_text())
+        native = BytesIO()
+        c = canvas.Canvas(native, pagesize=A4)
+        c.drawString(290, 12, '1')
+        c.save()
+        self.assertEqual(material_text.page_coverage(native.getvalue(), 1), 'full')
+
+    def test_language_retry_keeps_draft_on_failure_and_preserves_concurrent_review(self):
+        with (patch.object(material_text, 'executable', return_value='test-engine'),
+              patch.object(material_text, 'engine_languages', return_value=['eng', 'rus']),
+              patch.object(material_text, 'run_engine', return_value=fake_tsv()) as engine):
+            first = self.recognize()
+            engine.side_effect = ValueError('Ошибка OCR')
+            with self.assertRaisesRegex(ValueError, 'Ошибка OCR'):
+                self.recognize(language='rus')
+            self.assertEqual(self.recognize(), first)
+            engine.side_effect = None
+            second = self.recognize(language='rus')
+            self.assertEqual(second['language'], 'rus')
+            self.assertNotEqual(first['revision'], second['revision'])
+            def concurrent_review(*args, **kwargs):
+                material_text.confirm(self.store, self.pid, self.did, 'original', 2, self.source,
+                                      second['revision'], ['User correction'])
+                return fake_tsv()
+            engine.side_effect = concurrent_review
+            saved = self.recognize(language='eng')
+            self.assertTrue(saved['confirmed'])
+            self.assertEqual(saved['lines'][0]['text'], 'User correction')
+            engine.reset_mock()
+            self.assertEqual(self.recognize(language='eng'), saved)
+            engine.assert_not_called()
 
     def test_correction_archive_restore_and_corrupted_record_rejection(self):
         before = self.store.export(self.store.load(self.pid))
@@ -229,6 +283,81 @@ class MaterialTextTests(TestCase):
         self.assertEqual((hit['version'], hit['part'], hit['page'], hit['method']),
                          (latest['version_id'], 'ready', 2, 'confirmed-ocr'))
 
+        dest = restored_library.store
+        pid = dest.create('Independent copy')['id']
+        row = {'mode': 'passthrough', 'number': 1, 'filename': 'Annex1.pdf'}
+        preview = restored_library.import_preview(pid, [{**first, **row}])
+        imported = restored_library.import_apply(preview['token'])
+        self.assertEqual(imported['schema'], 2)
+        did = imported['documents'][0]['id']
+        update = restored_library.update_preview(pid, did, latest['version_id'])
+        updated = restored_library.update_apply(update['token'])
+        self.assertEqual(updated['schema'], 5)
+        args = (dest, pid, did, 'original', 2, self.source)
+        record = material_text.page_status(*args)['record']
+        self.assertTrue(record['confirmed'])
+        material_text.confirm(*args, record['revision'], ['Independent correction'])
+        preview = restored_library.import_preview(pid, [{**latest, **row, 'number': 2, 'filename': 'Annex2.pdf'}])
+        restored_library.import_apply(preview['token'])
+        self.assertEqual(material_text.page_status(*args)['record']['lines'][0]['text'], 'Independent correction')
+        archive_path = backup.save_archive(dest, pid, dest.root / 'independent.zip')
+        offline = Store(dest.root / 'offline')
+        restored = backup.restore_archive(offline, archive_path)
+        found = material_text.search_project(offline, restored['id'], 'Independent correction')
+        self.assertEqual([hit['method'] for hit in found['hits']], ['confirmed-ocr', 'confirmed-ocr'])
+
+    def test_import_recovers_interrupted_sidecar_commit_and_preserves_existing_draft(self):
+        from exhibit import library_ocr
+        with (patch.object(material_text, 'executable', return_value='test-engine'),
+              patch.object(material_text, 'engine_languages', return_value=['eng']),
+              patch.object(material_text, 'run_engine', return_value=fake_tsv())):
+            draft = self.recognize()
+        library = Library(self.store)
+        lid = library.create('Reviewed')['id']
+        confirmed = material_text.confirm(self.store, self.pid, self.did, 'original', 2, self.source,
+                                          draft['revision'], ['Approved version'])
+        preview = library.save_preview(lid, self.pid, [{'document_id': self.did}])
+        version, = library.publish(preview['token'])['materials']
+        material_text.save_record(self.store, self.pid, draft)
+        preview = library.import_preview(self.pid, [{**version, 'mode':'passthrough', 'number':2, 'filename':'Extra.pdf'}])
+        token = preview['token']
+        with patch.object(self.store, 'save', side_effect=OSError('disk full')), self.assertRaises(ValueError):
+            library.import_apply(token)
+        self.assertEqual(material_text.read_record(self.store, self.pid, self.source, 2), draft)
+        self.assertEqual(len(self.store.load(self.pid)['documents']), 1)
+        with patch.object(library_ocr, 'finish', side_effect=OSError('interruption')), self.assertRaises(ValueError):
+            library.import_apply(token)
+        self.assertEqual(len(library.import_apply(token)['documents']), 2)
+        self.assertEqual(material_text.read_record(self.store, self.pid, self.source, 2), confirmed)
+        self.assertFalse((self.store.folder(self.pid) / library_ocr.JOURNAL).exists())
+
+    def test_prepare_import_transfers_only_ocr_of_selected_original_and_translation(self):
+        p = self.store.load(self.pid)
+        self.store.update(p, self.did, {'mode': 'prepare', 'number': 1})
+        self.store.upload(p, 'Translation.pdf', mixed_pdf('Translated attachment'), kind='translation', did=self.did)
+        self.store.approve(p, self.did, 'translation')
+        doc = p['documents'][0]
+        with (patch.object(material_text, 'executable', return_value='test-engine'),
+              patch.object(material_text, 'engine_languages', return_value=['eng']),
+              patch.object(material_text, 'run_engine', return_value=fake_tsv())):
+            for role in ('original', 'translation'):
+                args = (self.store, self.pid, self.did, role, 2, doc[role]['sha256'])
+                draft = material_text.recognize(*args, 'eng')
+                material_text.confirm(*args, draft['revision'], [role + ' reviewed'])
+        library = Library(self.store)
+        lid = library.create('Paired texts')['id']
+        preview = library.save_preview(lid, self.pid, [{'document_id': self.did}])
+        self.assertFalse(preview['errors'], preview['errors'])
+        version, = library.publish(preview['token'])['materials']
+        pid = self.store.create('Independent pair')['id']
+        preview = library.import_preview(pid, [{**version, 'mode':'prepare', 'number':1, 'filename':'Annex1.pdf'}])
+        self.assertFalse(preview['errors'], preview['errors'])
+        imported = library.import_apply(preview['token'])
+        self.assertEqual(imported['schema'], 5)
+        for role in ('original', 'translation'):
+            hits = material_text.search_project(self.store, pid, role + ' reviewed', part=role)['hits']
+            self.assertEqual([(hit['part'], hit['method']) for hit in hits], [(role, 'confirmed-ocr')])
+
     def test_searchable_copy_preserves_rendered_pages_and_rejects_forms_signatures(self):
         with self.assertRaisesRegex(ValueError, 'Сначала распознайте'):
             searchable_pdf.make_copy(self.store, self.pid, self.did, 'original', self.source)
@@ -300,8 +429,8 @@ class MaterialTextTests(TestCase):
         first = service.start('index_pages', {'pid':self.pid}, text_project=self.pid)['id']
         self.assertEqual(self.wait_job(service, first)['result']['reused'], 0)
         with open_index(self.store.root) as index:
-            self.assertIn('Срок поставки', index.get(self.source, 1))
-            self.assertEqual(index.get(self.source, 2), '')
+            self.assertIn('Срок поставки', index.get(self.source, 1).text)
+            self.assertEqual(index.get(self.source, 2), ('', 'empty'))
         another = Jobs(Library(self.store))
         self.assertEqual(another.latest_text(self.pid)['id'], first)
         second = another.start('index_pages', {'pid':self.pid}, text_project=self.pid)['id']

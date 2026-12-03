@@ -21,14 +21,40 @@ export default function MaterialText({project, api, onDirty, onProject, saveBlob
   const [edited, setEdited] = useState(false);
   const [notice, setNotice] = useState('');
   const [volumeShown, setVolumeShown] = useState(false);
+  const [finishedJob, setFinishedJob] = useState(null);
   const heading = useRef(null);
   const mounted = useRef(false);
   const base = `/projects/${project.id}`;
   const onTextJobFinished = useCallback(async job => {
     if (job.action !== 'ocr_pages') return;
     const updated = await api(base);
-    if (mounted.current) onProject(updated);
+    if (mounted.current) {
+      onProject(updated);
+      setFinishedJob(job);
+      setResult(null);
+    }
   }, [api, base, onProject]);
+
+  useEffect(() => {
+    if (!finishedJob || edited || busy) return;
+    const args = finishedJob.arguments;
+    if (!target?.route || args.did !== target.document || args.part !== target.part ||
+        args.source !== target.source || !args.pages.includes(target.page)) {
+      setFinishedJob(null);
+      return;
+    }
+    const controller = new AbortController();
+    const params = new URLSearchParams({page: target.page, part: target.part, source: target.source});
+    api(`${target.route}?${params}`, undefined, {signal: controller.signal}).then(value => {
+      if (!controller.signal.aborted) {
+        setStatus(value);
+        if (value.record && engine?.languages.includes(value.record.language)) setLanguage(value.record.language);
+      }
+    }).catch(error => {
+      if (!controller.signal.aborted) setError(error.message);
+    }).finally(() => {if (!controller.signal.aborted) setFinishedJob(null);});
+    return () => controller.abort();
+  }, [finishedJob, edited, busy, target, api, engine]);
 
   useEffect(() => {
     mounted.current = true;
@@ -64,6 +90,7 @@ export default function MaterialText({project, api, onDirty, onProject, saveBlob
       const response = await api(`${base}/text-search`, {...criteria, offset, snapshot: cursor?.snapshot});
       setResult({...response, criteria, hits: offset ? [...cursor.hits, ...response.hits] : response.hits,
         checked: response.checked + offset, without_text: response.without_text + (cursor?.without_text || 0),
+        partial_text: response.partial_text + (cursor?.partial_text || 0),
         unavailable: response.unavailable + (cursor?.unavailable || 0)});
     });
   }
@@ -91,6 +118,7 @@ export default function MaterialText({project, api, onDirty, onProject, saveBlob
       }
       const response = await api(`${route}?${params}`);
       setStatus(response);
+      if (response.record && engine?.languages.includes(response.record.language)) setLanguage(response.record.language);
       setTarget({...page, route, image: `/api${route}/image?${params}`});
     });
   }
@@ -156,14 +184,18 @@ export default function MaterialText({project, api, onDirty, onProject, saveBlob
         <PagePicture key={target.image} target={target}/>
         <div>
           {status.record ? <Review key={status.record.revision} record={status.record} onDirty={setDirty} busy={Boolean(busy)} onSave={(revision, lines) => save('confirm', {revision, lines})}/>
-            : status.embedded ? <p>У страницы есть встроенный текст. Он доступен для поиска.</p>
-              : <div><p>У страницы нет встроенного текста. Её можно распознать локально.</p>
-                {engine?.available && <div className="actions">
-                  <label>Язык<SelectLanguage language={language} onChange={setLanguage} engine={engine} disabled={Boolean(busy)}/></label>
-                  <button className="primary" disabled={Boolean(busy) || !language} onClick={() => save('ocr', {language})}>Распознать страницу</button>
-                </div>}
-                {engine?.message && <p className="warning-note">{engine.message}</p>}
-              </div>}
+            : <p>{status.embedded ? 'У страницы есть встроенный текст. Он доступен для поиска.'
+              : status.partial_text ? 'Текстовый слой покрывает только часть страницы. Распознайте скан для поиска по его содержанию.'
+              : 'У страницы нет встроенного текста. Её можно распознать локально.'}</p>}
+          {!status.embedded && !status.record?.confirmed && <>
+            {engine?.available && <div className="actions">
+              <label>Язык<SelectLanguage language={language} onChange={setLanguage} engine={engine} disabled={actionsLocked}/></label>
+              <button className="primary" disabled={actionsLocked || !language || language === status.record?.language} onClick={() => save('ocr', {language})}>
+                {status.record ? 'Распознать на выбранном языке' : 'Распознать страницу'}
+              </button>
+            </div>}
+            {engine?.message && <p className="warning-note">{engine.message}</p>}
+          </>}
           {status.record?.confirmed && <div className="actions"><button disabled={actionsLocked} onClick={downloadCopy}>Скачать PDF с поисковым слоем</button></div>}
         </div>
       </div>}
@@ -190,6 +222,7 @@ export function SearchResults({result, disabled, onOpen, onMore}) {
   return <section aria-label="Результаты поиска">
     <p>Проверено {result.checked} из {result.pages} {unit} · найдено: {result.hits.length}.</p>
     {Boolean(result.without_text || result.unavailable || result.next_offset) && <p className="warning-note">{result.without_text ? `Страниц без доступного текста: ${result.without_text}. ` : ''}{result.unavailable ? `Страниц с ошибкой чтения: ${result.unavailable}. ` : ''}{result.next_offset ? 'Выдача пока неполная.' : ''}</p>}
+    {result.partial_text > 0 && <p className="warning-note">Страниц с частичным текстовым слоем: {result.partial_text}. Распознайте их для поиска по скану.</p>}
     {result.hits.length > 0 && <ul className="material-text-results">{result.hits.map(hit => <li key={JSON.stringify([hit.document, hit.version, hit.part, hit.prepared_page, hit.page, hit.location])}>
       <button disabled={disabled} onClick={() => onOpen(hit)}>{hitLabel(hit)}</button>
       <small>{methods[hit.method]}</small><p>{hit.context}</p>

@@ -514,6 +514,7 @@ class Library:
             raise ValueError('Выберите от 1 до 100 материалов для одной операции.')
 
     def import_apply(self, token, cancel=lambda:False, progress=lambda *args:None):
+        from . import library_ocr
         folder = self.pending(token); plan = json_data((folder/'plan.json').read_bytes())
         if plan.get('action')!='import': raise ValueError('Повторите проверку назначений для добавления в подачу.')
         with LOCK, io_errors():
@@ -522,10 +523,12 @@ class Library:
             if plan['errors'] or not plan['documents']: raise ValueError('Исправьте назначения до добавления. Ничего не изменено.')
             if digest(p) != plan['project_digest']: raise ValueError('Подача изменилась в другом окне. Повторите предварительную проверку.')
             # Stage all bytes before changing even the project schema.
+            records = {}
             for d in plan['documents']:
                 progress(plan['documents'].index(d),len(plan['documents']),'Копируем независимые файлы')
                 prov = d['provenance']; v = self.version(prov['library_id'],prov['material_id'],prov['version_id'],verify=True)
                 if digest(v) != prov['version_hash']: raise ValueError('Идентичность версии изменилась.')
+                library_ocr.stage(self.store, p['id'], d, v, folder, records)
                 for source in (d['original'],d['translation']):
                     if cancel(): raise ValueError('Добавление отменено; подача сохранена.')
                     if source:
@@ -533,7 +536,7 @@ class Library:
                         shutil.copyfile(self.folder(prov['library_id'])/'blobs'/source['blob'],folder/source['blob'])
             if cancel(): raise ValueError('Добавление отменено; подача сохранена.')
             from .schema import upgrade
-            p = upgrade(self.store,p,target=max(2,p['schema']),persist=False)
+            p = upgrade(self.store,p,target=max(5 if records else 2, p['schema']),persist=False)
             proposed = deepcopy(p)
             inputs = self.store.folder(p['id'])/'inputs'; inputs.mkdir(exist_ok=True)
             for d in plan['documents']:
@@ -545,7 +548,7 @@ class Library:
                 proposed['documents'].append(deepcopy(d))
             proposed['scanned']=False; proposed['links_reviewed']=False
             proposed.setdefault('library_operations',{})[token] = [d['id'] for d in plan['documents']]
-            self.store.save(proposed)
+            library_ocr.commit(self.store, proposed, token, folder, records)
             return self.store.public(proposed)
 
     def compare(self, lid, mid, before, after, cancel=lambda:False, progress=lambda *args:None):
@@ -646,6 +649,7 @@ class Library:
             return {'token':folder.name,**plan}
 
     def update_apply(self, token, cancel=lambda:False, progress=lambda *args:None):
+        from . import library_ocr
         from .backup import save_archive
         folder=self.pending(token); plan=json_data((folder/'plan.json').read_bytes())
         if plan.get('action')!='update': raise ValueError('Повторите сравнение для обновления приложения.')
@@ -664,6 +668,11 @@ class Library:
             checked=inspect_archive(snapshot)
             if digest(checked['project'])!=digest(p): raise ValueError('Снимок не соответствует подаче. Повторите сравнение.')
             try:
+                records = {}
+                library_ocr.stage(self.store, p['id'], d, v, folder, records)
+                if records and p['schema'] < 5:
+                    from .schema import upgrade
+                    p = upgrade(self.store, p, target=5, persist=False)
                 for source in (d['original'],d['translation']):
                     if cancel(): raise ValueError('Обновление отменено; подача сохранена.')
                     if source:
@@ -680,7 +689,7 @@ class Library:
                 proposed['documents']=[deepcopy(d) if x['id']==d['id'] else x for x in proposed['documents']]
                 if plan['links_review']: proposed['scanned']=False; proposed['links_reviewed']=False
                 proposed.setdefault('library_operations',{})[token]={'snapshot':'backups/'+snapshot.name}
-                self.store.save(proposed)
+                library_ocr.commit(self.store, proposed, token, folder, records)
             except Exception as exc: raise ValueError(f'Обновление не применено. Подача сохранена; снимок: backups/{snapshot.name}. {exc}') from exc
             return self.store.public(proposed)
 

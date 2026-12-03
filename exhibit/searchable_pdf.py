@@ -68,7 +68,7 @@ def make_copy(store, pid, did, part, source_hash):
                     raise ValueError(f'Сначала подтвердите распознанный текст страницы {number}.')
                 continue
             with pdf.PDF_LOCK, closing(document[number - 1]) as page, closing(page.get_textpage()) as text:
-                if not material_text.embedded_value(text):
+                if material_text.embedded_page(page, text).coverage != 'full':
                     raise ValueError(f'Сначала распознайте и подтвердите страницу {number}.')
     finally:
         with pdf.PDF_LOCK:

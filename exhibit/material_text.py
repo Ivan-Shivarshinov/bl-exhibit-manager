@@ -19,7 +19,7 @@ import time
 from PIL import Image
 
 from . import external_process, pdf, schema
-from .text_index import open_index
+from .text_index import IndexedPage, open_index
 from .project import LOCK, identifier
 
 
@@ -128,7 +128,7 @@ def check_record(record, digest, number):
 def read_record(store, pid, digest, number):
     path = store.folder(pid) / record_name(digest, number)
     try:
-        with path.open('rb') as stream:
+        with LOCK, path.open('rb') as stream:
             raw = stream.read(OCR_LIMIT + 1)
         if len(raw) > OCR_LIMIT:
             raise ValueError('Файл распознавания слишком большой.')
@@ -155,8 +155,8 @@ def page_status(store, pid, did, part, number, digest):
         project = store.load(pid)
         source = page_source(store, project, did, part, number, digest)
         record = read_record(store, pid, source['sha256'], number)
-    return {'source': source['sha256'], 'embedded': False if record else has_embedded(store.source(project, source), number),
-            'record': record}
+    coverage = None if record else page_coverage(store.source(project, source), number)
+    return {'source': source['sha256'], 'embedded': coverage == 'full', 'partial_text': coverage == 'partial', 'record': record}
 
 
 def page_image(store, pid, did, part, number, digest):
@@ -191,6 +191,10 @@ def union(rectangles):
             max(r[2] for r in rectangles), max(r[3] for r in rectangles)]
 
 
+def reusable(record, language):
+    return record and (record['confirmed'] or record['language'] == language)
+
+
 def recognize(store, pid, did, part, number, digest, language, cancel=None):
     if not isinstance(digest, str) or language not in LANGUAGES:
         raise ValueError('Укажите исходник и язык распознавания.')
@@ -198,7 +202,7 @@ def recognize(store, pid, did, part, number, digest, language, cancel=None):
         project = store.load(pid)
         source = page_source(store, project, did, part, number, digest)
         old = read_record(store, pid, digest, number)
-        if old:
+        if reusable(old, language):
             return old
     if not OCR_SLOT.acquire(blocking=False):
         raise ValueError('Уже распознаётся другая страница. Повторите после завершения.')
@@ -206,7 +210,7 @@ def recognize(store, pid, did, part, number, digest, language, cancel=None):
         if cancel and cancel():
             raise ValueError('Распознавание остановлено.')
         data = store.source(project, source)
-        if has_embedded(data, number):
+        if not old and page_coverage(data, number) == 'full':
             raise ValueError('На странице есть встроенный текст. Найдите его через поиск.')
         path = executable()
         if not path or language not in engine_languages(path):
@@ -227,8 +231,11 @@ def recognize(store, pid, did, part, number, digest, language, cancel=None):
             current = store.load(pid)
             latest = page_source(store, current, did, part, number, digest)
             store.source(current, latest)
-            if saved := read_record(store, pid, digest, number):
-                return saved
+            saved = read_record(store, pid, digest, number)
+            if saved != old:
+                if reusable(saved, language):
+                    return saved
+                raise ValueError('Текст уже изменился. Откройте свежую версию страницы.')
             schema.upgrade(store, current, target=max(current['schema'], 5))
             save_record(store, pid, record)
             return record
@@ -335,11 +342,31 @@ def embedded_value(text):
     return value if '\ufffd' not in value and any(char.isalnum() for char in value) else ''
 
 
-def has_embedded(data, number):
+def embedded_page(page, text):
+    value = embedded_value(text)
+    if not value:
+        return IndexedPage('', 'empty')
+    # A page-sized scan can have a native folio, running header or Bates stamp.
+    # Keep those hits, but don't count the image body as searchable.
+    left, bottom, right, top = page.get_bbox()
+    page_area = (right - left) * (top - bottom)
+    for image in page.get_objects(filter=[pdf.pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
+        x0, y0, x1, y1 = image.get_bounds()
+        x0, y0, x1, y1 = max(left, x0), max(bottom, y0), min(right, x1), min(top, y1)
+        width, height = x1 - x0, y1 - y0
+        if width <= 0 or height <= 0 or width * height < .4 * page_area:
+            continue
+        body = text.get_text_bounded(x0 + .08 * width, y0 + .08 * height, x1 - .08 * width, y1 - .08 * height)
+        if not any(char.isalpha() for char in body) and not re.search(r'\d\s+\d', body):
+            return IndexedPage(value, 'partial')
+    return IndexedPage(value, 'full')
+
+
+def page_coverage(data, number):
     try:
         with pdf.PDF_LOCK, closing(pdf.pdfium.PdfDocument(data)) as doc:
             with closing(doc[number - 1]) as page, closing(page.get_textpage()) as text:
-                return bool(embedded_value(text))
+                return embedded_page(page, text).coverage
     except pdf.pdfium.PdfiumError as exc:
         raise ValueError(f'Не удалось прочитать страницу {number}.') from exc
 
@@ -396,23 +423,24 @@ def match_context(value, start, end):
 def native_match(document, number, patterns, rect=None, index=None, source=None):
     with pdf.PDF_LOCK:
         with closing(document[number - 1]) as page, closing(page.get_textpage()) as text:
-            value = embedded_value(text)
+            entry = embedded_page(page, text)
+            value = entry.text
             if index is not None and index.get(source, number) is None:
-                index.put(source, number, value)
+                index.put(source, number, entry)
             if not value:
-                return False, None
+                return 'empty', None
             if rect is not None:
                 value, coordinates = fragment_text(page, text, value, rect)
                 if not any(char.isalnum() for char in value):
-                    return False, None
+                    return 'empty', None
                 hit = matching_span(value, patterns)
                 if not hit:
-                    return True, None
+                    return entry.coverage, None
                 start, end = hit
                 boxes = [box for box in coordinates[start:end] if box]
-                return True, {'context': match_context(value, start, end), 'boxes': boxes, 'method': 'embedded'}
+                return entry.coverage, {'context': match_context(value, start, end), 'boxes': boxes, 'method': 'embedded'}
             if not (span := matching_span(value, patterns)):
-                return True, None
+                return entry.coverage, None
             start, end = span
             snippet = match_context(value, start, end)
             indices = rectangle_indices(text, value, start, end)
@@ -420,7 +448,7 @@ def native_match(document, number, patterns, rect=None, index=None, source=None)
             with closing(page.render(scale=pdf.raster_scale(*page.get_size(), 1), limit_image_cache=True)) as bitmap:
                 conv = bitmap.get_posconv(page)
                 boxes = [normalize_box(conv, rectangle, bitmap.width, bitmap.height) for rectangle in rectangles]
-            return True, {'context': snippet, 'boxes': [b for b in boxes if b[0] < b[2] and b[1] < b[3]], 'method': 'embedded'}
+            return entry.coverage, {'context': snippet, 'boxes': [b for b in boxes if b[0] < b[2] and b[1] < b[3]], 'method': 'embedded'}
 
 
 @dataclass
@@ -444,7 +472,7 @@ def search_sources(files, entries, query, match_case, offset, snapshot, index):
     total = sum(len(file.units) for file in files) + len(entries)
     if offset > total:
         raise ValueError('Смещение вне результатов поиска.')
-    seen = scanned = unread = skipped = 0
+    seen = scanned = partial_pages = unread = skipped = 0
     hits, errors = [], []
     deadline = time.monotonic() + 9
 
@@ -472,20 +500,21 @@ def search_sources(files, entries, query, match_case, offset, snapshot, index):
                 try:
                     if data is None:
                         raise ValueError('Исходник недоступен.')
-                    if file.review and (record := file.review(page)):
-                        result = ocr_match(record, patterns, rect)
-                        scanned += bool(rect is not None and not any(inside(line['box'], rect) for line in record['lines']))
-                    else:
+                    record = file.review(page) if file.review else None
+                    result = ocr_match(record, patterns, rect) if record else None
+                    if not result:
                         source = file.identity['source']
                         cached = index.get(source, page)
-                        if rect is None and cached is not None and not matching_span(cached, patterns):
-                            scanned += not cached
-                            continue
-                        if document is None:
-                            with pdf.PDF_LOCK:
-                                document = pdf.pdfium.PdfDocument(data)
-                        embedded, result = native_match(document, page, patterns, rect, index, source)
-                        scanned += not embedded
+                        if rect is None and cached is not None and not matching_span(cached.text, patterns):
+                            coverage = cached.coverage
+                        else:
+                            if document is None:
+                                with pdf.PDF_LOCK:
+                                    document = pdf.pdfium.PdfDocument(data)
+                            coverage, result = native_match(document, page, patterns, rect, index, source)
+                        if not record or not any(inside(line['box'], rect) for line in record['lines']):
+                            scanned += coverage == 'empty'
+                            partial_pages += coverage == 'partial'
                 except (ValueError, OSError, pdf.pdfium.PdfiumError):
                     unread += 1
                     if len(errors) < 8:
@@ -510,7 +539,7 @@ def search_sources(files, entries, query, match_case, offset, snapshot, index):
             if match := matching_span(entry['text'], patterns):
                 hits.append({**entry['identity'], 'context': match_context(entry['text'], *match),
                              'span': list(match), 'method': 'docx'})
-    return {'hits': hits, 'pages': total, 'checked': seen, 'without_text': scanned, 'unavailable': unread,
+    return {'hits': hits, 'pages': total, 'checked': seen, 'without_text': scanned, 'partial_text': partial_pages, 'unavailable': unread,
             'errors': errors, 'snapshot': current_snapshot, 'next_offset': offset + seen if offset + seen < total else None}
 
 

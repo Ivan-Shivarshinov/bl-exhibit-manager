@@ -88,7 +88,18 @@ def exercise(request, route, doc, russian_pdf):
 
     russian = request(route + '/upload?name=Annex13.pdf&mode=passthrough', raw=russian_pdf)['documents'][-1]
     request(route + '/documents/' + russian['id'], {'designation': 'Annex', 'number': 13})
-    recognize(request, route, russian, 'rus', 'сроке отгрузки')
+    for _ in range(2):  # The cached search must report the same incomplete coverage.
+        result = request(route + '/text-search', {'query': 'сроке отгрузки'})
+        assert result['partial_text'] == 1 and not result['hits'], result
+    page = {'part': 'original', 'page': 2, 'source': russian['original']['sha256']}
+    lookup = route + '/documents/' + russian['id'] + '/text-page'
+    assert request(lookup + '?' + urlencode(page))['partial_text']
+    wrong = request(lookup + '/ocr', {**page, 'language': 'eng'})
+    assert wrong['language'] == 'eng' and not wrong['confirmed']
+    _, _, revision, _, _ = recognize(request, route, russian, 'rus', 'сроке отгрузки')
+    assert revision != wrong['revision']
+    hit, = request(route + '/text-search', {'query': 'сроке отгрузки'})['hits']
+    assert hit['page'] == 2 and hit['document'] == russian['id']
 
     library = request('/api/libraries', {'name': 'Synthetic case materials'})['id']
     pair = []
@@ -108,6 +119,16 @@ def exercise(request, route, doc, russian_pdf):
     reviewed, = operation(request, 'publish', token=plan['token'])['materials']
     hit, = request('/api/libraries/' + library + '/text-search', {'query': '"' + CORRECTION + '"'})['hits']
     assert hit['version'] == reviewed['version_id'] and hit['method'] == 'confirmed-ocr', hit
+
+    reuse = '/api/projects/' + request('/api/projects', {'name': 'Synthetic independent OCR reuse'})['id']
+    plan = operation(request, 'import_preview', pid=reuse.rsplit('/', 1)[1], rows=[{
+        **reviewed, 'number': 1, 'designation': 'Annex', 'filename': 'Annex1.pdf', 'folder': '', 'mode': 'passthrough',
+    }])
+    assert not plan['errors'], plan['errors']
+    reused = operation(request, 'import_apply', token=plan['token'])
+    assert reused['schema'] == 5
+    assert reused['documents'][0]['original']['sha256'] == doc['original']['sha256']
+    search_review(request, reuse)
 
     plan = operation(request, 'import_preview', pid=route.rsplit('/', 1)[1], rows=[{
         **material, 'number': 14, 'designation': 'Annex', 'filename': 'Annex14.pdf', 'folder': '', 'mode': 'prepare',
@@ -152,7 +173,7 @@ def main():
             old_sha = file_digest(stream, 'sha256').hexdigest()
         assert old_sha == PREVIOUS_HASHES[target], old_sha
 
-        english, russian = mixed_pdf(ENGLISH_TEXT), mixed_pdf(RUSSIAN_TEXT)
+        english, russian = mixed_pdf(ENGLISH_TEXT), mixed_pdf(RUSSIAN_TEXT, footer='1')
         with running(old, root, data, 'old', previous_version=PREVIOUS) as request:
             assert request('/api/health')['version'] == PREVIOUS
             pid = request('/api/projects', {'name': 'Synthetic material intake upgrade'})['id']
@@ -197,6 +218,7 @@ def main():
         'target': target, 'version': __version__, 'previous': PREVIOUS, 'previousPackageSha256': old_sha,
         'engine': version, 'models': ['eng', 'rus'], 'ocrQueueAndReview': True, 'libraryPairAndReuse': True,
         'exactCurrentVolume': True, 'searchableCopy': True, 'restoreWithoutEngine': True, 'rollback': True,
+        'numberedScan': True, 'draftLanguageChange': True, 'reviewedLibraryImport': True,
     }, indent=2), encoding='utf-8')
     if args.exchange:
         args.exchange.mkdir(parents=True, exist_ok=True)

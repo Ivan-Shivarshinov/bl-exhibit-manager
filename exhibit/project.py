@@ -100,12 +100,17 @@ class Store:
         return self.root / pid
 
     def load(self, pid):
-        try:
-            p = json.loads((self.folder(pid) / "project.json").read_text("utf-8"))
-        except FileNotFoundError as exc:
-            raise ValueError("Проект не найден.") from exc
-        if not isinstance(p, dict) or p.get('id') != pid:
-            raise ValueError('Идентификатор проекта не соответствует папке. Файлы не изменены.')
+        from . import library_ocr
+        folder = self.folder(pid)
+        with LOCK:
+            try:
+                p = json.loads((folder / "project.json").read_text("utf-8"))
+            except FileNotFoundError as exc:
+                raise ValueError("Проект не найден.") from exc
+            if not isinstance(p, dict) or p.get('id') != pid:
+                raise ValueError('Идентификатор проекта не соответствует папке. Файлы не изменены.')
+            if (folder / library_ocr.JOURNAL).exists():
+                library_ocr.finish(self, p)
         from .schema import upgrade
         result = upgrade(self, p, target=p.get('schema'))
         from .index_settings import settings

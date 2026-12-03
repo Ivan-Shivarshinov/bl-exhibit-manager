@@ -29,6 +29,7 @@ export default function LibraryTextSearch({api, lid, disabled, onVersion}) {
     try {
       const data = await api(`/libraries/${lid}/text-search`, {...criteria, offset, snapshot: cursor?.snapshot});
       setResult({...data, criteria, hits: [...(cursor?.hits || []), ...data.hits], checked: offset + data.checked,
+        partial_text: (cursor?.partial_text || 0) + data.partial_text,
         unavailable: (cursor?.unavailable || 0) + data.unavailable, without_text: (cursor?.without_text || 0) + data.without_text});
     } catch (error) {
       setError(error.message);
