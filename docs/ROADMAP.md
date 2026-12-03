@@ -103,7 +103,7 @@
 
 Цель командной 1.0 и пересобранная карта выпусков приняты пользователем. N03–N08 выпущены в 0.7.0. [OpenSpec](../openspec/changes/archive/2026-11-14-submission-pdf-volumes/proposal.md), [отчёт](PDF-VOLUMES-VALIDATION.md), [PR #10](https://github.com/Ivan-Shivarshinov/bl-exhibit-manager/pull/10).
 
-0.8.0 с приёмом и поиском материалов готова к публикации. Все три нативные сборки прошли обновление с 0.7.0 и обмен архивами. [Архив OpenSpec](../openspec/changes/archive/2026-11-25-material-intake-search/tasks.md). [Проверка 0.8.0](MATERIAL-INTAKE-VALIDATION.md).
+Кандидат 0.8.0 готов к публикации. В сборке `774c211` исправлены обработка скана с текстовым номером, смена языка черновика OCR и перенос сверенного текста из библиотеки. На Windows и обеих архитектурах Mac подтверждены три исправления, обновление с 0.7.0 и обмен архивами. [Архив OpenSpec](../openspec/changes/archive/2026-11-25-material-intake-search/tasks.md). [Проверка 0.8.0](MATERIAL-INTAKE-VALIDATION.md).
 
 Семантика/AI, дополнительные форматы, межпроектные дубли и расширенные PDF-действия отмечены в плане как предложения. Ни один пункт не снимается без записи решения пользователя.
 
