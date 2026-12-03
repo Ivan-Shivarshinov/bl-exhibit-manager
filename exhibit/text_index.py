@@ -7,7 +7,7 @@ from . import pdf
 
 
 MAX_BYTES = 64 * 1024 * 1024
-FORMAT = f'2-{pdf.pdfium.PDFIUM_INFO.build}'
+FORMAT = f'3-{pdf.pdfium.PDFIUM_INFO.build}'
 
 
 class IndexedPage(NamedTuple):

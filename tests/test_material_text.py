@@ -145,6 +145,23 @@ class MaterialTextTests(TestCase):
             self.assertEqual(self.recognize(language='eng'), saved)
             engine.assert_not_called()
 
+    def test_numbered_scan_inside_resized_pdf_form(self):
+        image = ImageReader(Image.new('RGB', (20, 30), 'white'))
+        for width, height, expected in [(*A4, 'partial'), (25, 35, 'full')]:
+            with self.subTest(expected=expected):
+                stream = BytesIO()
+                c = canvas.Canvas(stream, pagesize=A4)
+                c.beginForm('raster', 0, 0, 1, 1)
+                c.drawImage(image, 0, 0, 1, 1)
+                c.endForm()
+                c.saveState()
+                c.scale(width, height)
+                c.doForm('raster')
+                c.restoreState()
+                c.drawString(290, 12, '1')
+                c.save()
+                self.assertEqual(material_text.page_coverage(stream.getvalue(), 1), expected)
+
     def test_correction_archive_restore_and_corrupted_record_rejection(self):
         before = self.store.export(self.store.load(self.pid))
         with (patch.object(material_text, 'executable', return_value='test-engine'),

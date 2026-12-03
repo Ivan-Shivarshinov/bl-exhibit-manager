@@ -351,7 +351,14 @@ def embedded_page(page, text):
     left, bottom, right, top = page.get_bbox()
     page_area = (right - left) * (top - bottom)
     for image in page.get_objects(filter=[pdf.pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
-        x0, y0, x1, y1 = image.get_bounds()
+        # An image occupies a unit square. PDFium reports the transform relative
+        # to its enclosing Form XObject, which may scale that square to a sheet.
+        transform = image.get_matrix()
+        parent = image.container
+        while parent is not None:
+            transform = transform.multiply(parent.get_matrix())
+            parent = parent.container
+        x0, y0, x1, y1 = transform.on_rect(0, 0, 1, 1)
         x0, y0, x1, y1 = max(left, x0), max(bottom, y0), min(right, x1), min(top, y1)
         width, height = x1 - x0, y1 - y0
         if width <= 0 or height <= 0 or width * height < .4 * page_area:
